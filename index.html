@@ -1,0 +1,431 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Code Bloom</title>
+<meta name="claude:search" content="An animated 3D flower made of thousands of text characters that grows and blooms while its code scrolls below. Spin it, zoom, scrub the timeline, switch between rose, lotus and tulip, change colour and type your own words into the petals. Generative ASCII particle art.">
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;background:#050308;color:#d8d3e6;font:13px ui-monospace,Menlo,Consolas,monospace;overflow:hidden}
+#app{display:flex;flex-direction:column;height:100%}
+#stage{flex:1;position:relative;min-height:0}
+canvas#gl{width:100%;height:100%;display:block;touch-action:none;cursor:grab}
+button,input{font:inherit;color:inherit;background:#16111f;border:1px solid #2e2640;border-radius:8px;padding:7px 10px}
+button[aria-pressed=true]{border-color:#c9b8ff;background:#261d3a}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<div id="app">
+<style>
+#top{position:absolute;left:0;right:0;top:0;padding:10px;display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;pointer-events:none}
+#top div{display:flex;gap:6px;pointer-events:auto}
+.sw{width:30px;height:30px;border-radius:50%;padding:0;background:var(--c)}
+.sw[aria-pressed=true]{background:var(--c);border:3px solid #fff}
+#words{position:absolute;bottom:8px;left:0;right:0;text-align:center;padding:0 16px;font:italic 20px Georgia,serif;pointer-events:none;text-shadow:0 0 12px #000}
+#err{position:absolute;top:45%;width:100%;text-align:center}
+</style>
+<div id="stage">
+  <canvas id="gl" aria-label="Flower made of characters. Drag to turn, pinch to zoom, tap to scatter."></canvas>
+  <div id="top">
+    <div id="kinds"><button data-k="rose">Rose</button><button data-k="lotus">Lotus</button><button data-k="tulip">Tulip</button></div>
+    <div id="cols"></div>
+  </div>
+  <div id="words"></div>
+  <div id="err"></div>
+</div>
+<style>
+#panel{border-top:1px solid #221b30;background:#08060d}
+#bar{display:flex;gap:6px;align-items:center;padding:8px}
+#bar input[type=range]{flex:1;min-width:0;padding:0;border:0;background:none;accent-color:#c9b8ff}
+#msgrow{display:flex;gap:6px;padding:0 8px 8px}
+#msg{flex:1;min-width:0;font-size:16px}
+#head{display:flex;justify-content:space-between;padding:4px 10px;color:#8d85a5;font-size:11px;border-top:1px solid #1a1526}
+#code{height:19vh;overflow:hidden;position:relative;font-size:11px;line-height:17px;padding-bottom:4px}
+#code div{white-space:pre;padding:0 10px;color:#8a839e}
+#code div.on{background:#1d1630;color:#fff}
+.nocode #head,.nocode #code{display:none}
+</style>
+<div id="panel">
+  <div id="bar">
+    <button id="play" aria-label="Play or pause">❚❚</button>
+    <input id="time" type="range" min="0" max="11" step="0.01" value="0" aria-label="Growth timeline">
+    <button id="replay">↻</button>
+    <button id="toggle" aria-pressed="true">&lt;/&gt;</button>
+  </div>
+  <form id="msgrow"><input id="msg" maxlength="60" placeholder="Type a name or wish…" autocomplete="off"><button>Grow it</button></form>
+  <div id="head"><span id="fname"></span><span id="status"></span></div>
+  <div id="code"></div>
+</div>
+</div>
+<script>
+const TAU=Math.PI*2, GOLDEN=Math.PI*(3-Math.sqrt(5));
+const mix=(a,b,t)=>a+(b-a)*t;
+const clamp=(x)=>Math.max(0,Math.min(1,x));
+const smooth=(a,b,x)=>{const t=clamp((x-a)/(b-a));return t*t*(3-2*t)};
+
+const SPECIES={
+  rose:{petals:34,along:40,across:40},
+  lotus:{petals:28,along:52,across:30},
+  tulip:{petals:6,along:120,across:70}
+};
+
+// One petal: walk up its profile, then wrap it around the heart.
+function petalCurve(kind,k,s,open,n){
+  let lean,len,cup,lip,spread,turn=0,base=0.04+0.1*k;
+  if(kind==='rose'){
+    lean=mix(0.02+0.16*k, 0.1+1.08*Math.pow(k,1.7), open);
+    len=mix(1.0,1.45,k);
+    cup=1.5-lean;
+    lip=mix(-0.45*(1-k), 0.95*k, open);
+    spread=mix(2.1,0.95,k);
+  }else if(kind==='lotus'){
+    const ring=Math.floor(k*3.999);
+    lean=mix(0.08+ring*0.07, 0.28+ring*0.36, open);
+    len=0.95+ring*0.13;
+    cup=1.25-lean;
+    lip=mix(-0.5,-0.15,open);
+    spread=0.46+ring*0.02;
+    turn=ring*0.45; base=0.16+ring*0.04;
+  }else{
+    lean=mix(-0.02,0.34,open)+(k>0.45?0.08*open:0);
+    len=1.35;
+    cup=1.5-lean;
+    lip=mix(-0.55,-0.12,open);
+    spread=1.12; base=0.07+0.05*(k>0.45);
+    turn=(k>0.45?Math.PI/3:0);
+  }
+  const out=[]; let r=base, h=0;
+  for(let i=0;i<n;i++){
+    const u=i/(n-1);
+    const angle=lean+cup*Math.exp(-u*(kind==='tulip'?3.2:5))+lip*u*u*u*u;
+    r+=Math.sin(angle)*len/n; h+=Math.cos(angle)*len/n;
+    let width, edge;
+    if(kind==='lotus'){
+      width=Math.pow(Math.sin(Math.PI*Math.min(0.985,0.1+u*0.9)),0.8);
+      edge=0;
+    }else{
+      const tip=Math.max(0,(u-0.68)/0.32);
+      width=Math.min(1,0.4+u*1.5)*Math.sqrt(1-tip*tip*(kind==='tulip'?0.93:0.8));
+      edge=(kind==='rose')?0.035*Math.sin(s*7+k*31)*u*u*u:0;
+    }
+    out.push({r:r, h:h+edge, width:width*spread, turn:turn});
+  }
+  return out;
+}
+
+// A petal's place in the flower, on a golden-angle spiral.
+function petalPoint(curve,i,s,p){
+  const c=curve[i];
+  const turn=(c.turn!==undefined?c.turn:0)+p;
+  const theta=turn+s*c.width;
+  const radius=Math.max(0.02,c.r)*(1+0.06*s);
+  return [radius*Math.sin(theta), c.h+0.03*s*s, radius*Math.cos(theta)];
+}
+
+// The stem: a gently bent tube climbing towards the flower.
+function stemPoint(v,a){
+  const y=mix(-2.7,0.02,v);
+  const bend=0.13*Math.sin(v*3.1);
+  const radius=0.055-0.012*v;
+  return [bend+radius*Math.sin(a), y, radius*Math.cos(a)];
+}
+
+// A leaf: a serrated blade with a raised midrib.
+function leafPoint(u,s,height,heading,size){
+  const serrate=1+0.09*((u*11)%1-0.5);
+  const width=0.3*Math.pow(Math.sin(Math.PI*u),0.75)*serrate;
+  const out=(u+0.04)*size;
+  const up=u*0.9-u*u*0.75+Math.abs(s)*width*0.35;
+  const side=s*width*size;
+  const x=out*Math.sin(heading)+side*Math.cos(heading);
+  const z=out*Math.cos(heading)-side*Math.sin(heading);
+  const bend=0.13*Math.sin((height+2.7)/2.72*3.1);
+  return [x+bend, height+up*size*0.7, z];
+}
+
+const COLORS={rose:['#ff2f7a','#e0182d','#ffb02e','#9d6bff','#f4eee8']};
+const PAL=COLORS.rose;
+const canvas=document.getElementById('gl');
+const gl=canvas.getContext('webgl',{antialias:false});
+const $=id=>document.getElementById(id);
+
+let kind='rose', color=PAL[0], words='', T=0, playing=true, clock=0, burst=0;
+let yaw=0.5, pitch=0.48, zoom=1, spin=0, count=0;
+try{const s=JSON.parse(localStorage.getItem('codebloom'))||{};if(SPECIES[s.kind])kind=s.kind;if(PAL.includes(s.color))color=s.color;words=s.words||''}catch(e){}
+if(matchMedia('(prefers-reduced-motion:reduce)').matches){T=11;playing=false}
+
+const VS=`
+attribute vec3 closed,open,nc,no; attribute vec4 info; attribute float part;
+uniform float T,clock,burst,yaw,pitch,dist,aspect,px; uniform mediump float glow;
+uniform vec3 petal;
+varying vec3 col; varying float alpha; varying float cell;
+void main(){
+  float birth=info.x, seed=info.y, shade=info.w;
+  cell=info.z;
+  float bloom=smoothstep(6.0,10.2,T);
+  vec3 pos=mix(closed,open,bloom);
+  vec3 n=normalize(mix(nc,no,bloom));
+  float p=smoothstep(0.0,1.0,clamp((T-birth)/1.0,0.0,1.0));
+  vec3 rnd=vec3(sin(seed*91.7),sin(seed*47.3+1.0),sin(seed*23.9+2.0));
+  pos+=(rnd*0.7+vec3(0.0,-0.5,0.0))*(1.0-p)*(1.0-p);
+  float fade=1.0;
+  if(part>0.5 && part<1.5 && fract(seed*13.7)<0.025 && T>9.5){
+    float a=fract(clock*0.11+seed*37.0);
+    pos+=n*a*0.5+vec3(0.12*sin(clock+seed*20.0)*a,a*a*0.9,0.0);
+    fade=1.0-a;
+  }
+  pos+=(n+rnd)*burst*(0.3+seed*0.9)*(part>0.5&&part<1.5?1.0:0.15);
+  pos.x+=0.025*sin(clock*0.9)*(pos.y+2.7)*0.4;
+  float cy=cos(yaw),sy=sin(yaw),cp=cos(pitch),sp=sin(pitch);
+  mat3 ry=mat3(cy,0.0,-sy, 0.0,1.0,0.0, sy,0.0,cy);
+  mat3 rx=mat3(1.0,0.0,0.0, 0.0,cp,sp, 0.0,-sp,cp);
+  vec3 q=rx*(ry*(pos+vec3(0.0,0.72,0.0)));
+  vec3 vn=rx*(ry*n); if(vn.z<0.0) vn=-vn;
+  float light=0.55+0.6*max(0.0,dot(vn,normalize(vec3(-0.35,0.65,0.65))));
+  vec3 base=part>0.5&&part<1.5?petal:(part>1.5?vec3(1.0,0.78,0.25):vec3(0.08,0.85,0.5));
+  col=base*light*(0.6+0.7*shade)+vec3(pow(shade,3.0)*0.4*light);
+  if(part>0.5&&part<1.5) col*=0.72+0.28*smoothstep(0.2,1.3,length(pos.xz))+0.25*shade;
+  alpha=p*fade;
+  col*=0.45+0.55*alpha;
+  float w=dist-q.z, f=3.2;
+  gl_Position=vec4(q.x*f/aspect, q.y*f, (w-dist)*0.2*w, w);
+  gl_PointSize=px*(part>0.5&&part<1.5?0.052:0.042)*f/w*(0.35+0.65*alpha)*(glow>0.5?3.5:1.0);
+}`;
+const FS=`
+precision mediump float;
+uniform sampler2D atlas; uniform mediump float glow;
+varying vec3 col; varying float alpha; varying float cell;
+void main(){
+  if(alpha<0.03) discard;
+  if(glow>0.5){
+    float d=length(gl_PointCoord-0.5)*2.0;
+    gl_FragColor=vec4(col,max(0.0,1.0-d)*0.055*alpha); return;
+  }
+  vec2 uv=(vec2(mod(cell,8.0),floor(cell/8.0))+gl_PointCoord)/8.0;
+  float ink=texture2D(atlas,uv).a;
+  float round_=step(length(gl_PointCoord-0.5),0.46);
+  if(ink<0.25 && round_<0.5) discard;
+  gl_FragColor=vec4(col*(ink>0.25?1.25:0.55),1.0);
+}`;
+
+let prog,U={},buffers;
+function setup(){
+  prog=gl.createProgram();
+  for(const [type,src] of [[gl.VERTEX_SHADER,VS],[gl.FRAGMENT_SHADER,FS]]){
+    const sh=gl.createShader(type); gl.shaderSource(sh,src); gl.compileShader(sh);
+    if(!gl.getShaderParameter(sh,gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(sh));
+    gl.attachShader(prog,sh);
+  }
+  gl.linkProgram(prog); if(!gl.getProgramParameter(prog,gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog)); gl.useProgram(prog);
+  for(const n of ['T','clock','burst','yaw','pitch','dist','aspect','px','glow','petal','atlas']) U[n]=gl.getUniformLocation(prog,n);
+  buffers=gl.createBuffer();
+  gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+}
+
+let chars=[];
+function makeAtlas(){
+  const text=(words.trim()?words.trim()+' · ':'{}()=>+*/;const[]<0.1>&def:λπ');
+  const seg=window.Intl&&Intl.Segmenter?[...new Intl.Segmenter().segment(text)].map(x=>x.segment):[...text];
+  const seq=seg.filter(c=>c.trim());
+  const uniq=[...new Set(seq)].slice(0,64);
+  chars=seq.map(c=>Math.max(0,uniq.indexOf(c)));
+  const a=document.createElement('canvas'); a.width=a.height=512;
+  const g=a.getContext('2d');
+  g.fillStyle='#fff'; g.textAlign='center'; g.textBaseline='middle'; g.font='bold 50px ui-monospace,Menlo,monospace';
+  uniq.forEach((c,i)=>g.fillText(c,(i%8)*64+32,Math.floor(i/8)*64+34,60));
+  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,a);
+  gl.generateMipmap(gl.TEXTURE_2D);
+}
+
+let seedState=7;
+const rand=()=>(seedState=(seedState*16807)%2147483647)/2147483647;
+const sub=(a,b)=>[a[0]-b[0],a[1]-b[1],a[2]-b[2]];
+function normal(f,a,b){
+  const e=0.01, p=f(a,b), u=sub(f(a+e,b),p), v=sub(f(a,b+e),p);
+  const n=[u[1]*v[2]-u[2]*v[1],u[2]*v[0]-u[0]*v[2],u[0]*v[1]-u[1]*v[0]];
+  const l=Math.hypot(...n)||1; return n.map(x=>x/l);
+}
+
+function build(){
+  seedState=7;
+  const d=[]; let g=0;
+  const add=(c,o,nc,no,birth,part,shade)=>{
+    d.push(...c,...o,...nc,...no,birth,rand(),chars[g++%chars.length],shade??rand(),part);
+  };
+  const same=(p,n,birth,part,shade)=>add(p,p,n,n,birth,part,shade);
+  // stem
+  for(let i=0;i<190;i++)for(let j=0;j<16;j++){
+    const v=i/189,a=j/16*TAU;
+    same(stemPoint(v,a),[Math.sin(a),0,Math.cos(a)],v*2.4+rand()*0.3,0,0.3+rand()*0.4);
+  }
+  // leaves (lotus gets floating pads)
+  if(kind==='lotus'){
+    for(const [cx,cz,R,y] of [[-0.95,0.2,0.75,-2.25],[0.9,-0.35,0.62,-2.45],[0.45,0.85,0.45,-2.65]])
+      for(let i=2;i<34;i++){
+        const r=i/33*R, m=Math.ceil(r*150);
+        for(let j=0;j<m;j++){
+          const a=j/m*TAU; if(a<0.35) continue;
+          same([cx+r*Math.sin(a),y+0.12*(r/R)**3,cz+r*Math.cos(a)],[0,1,0],1.4+r+rand()*0.4,0,(j%(Math.ceil(m/11))<1)?0.95:0.35);
+        }
+      }
+  }else{
+    const blades=kind==='tulip'
+      ?[[-2.6,1.4,1.5],[-2.6,-1.7,1.7]]
+      :[[-1.05,1.5,1.15],[-1.55,-1.4,1.25],[-2.05,0.4,0.85]];
+    for(const [h,head,size] of blades){
+      const f=(u,s)=>{
+        const p=leafPoint(u,s,h,head,size);
+        if(kind==='tulip'){p[1]+=u*u*size*0.55;p[0]*=0.6;p[2]*=0.6}
+        return p;
+      };
+      for(let i=0;i<80;i++)for(let j=0;j<31;j++){
+        const u=i/79,s=j/15-1;
+        same(f(u,s),normal(f,u,s),1.8+u*1.2+rand()*0.3,0,j===15?1:0.2+rand()*0.45);
+      }
+    }
+  }
+  // sepals
+  if(kind==='rose') for(let k=0;k<5;k++){
+    const th=k/5*TAU+0.3;
+    const f=(u,s)=>{const r=0.08+u*0.62,w=0.34*(1-u)*(0.3+u*2.2>1?1:0.3+u*2.2),a=th+s*w;
+      return [r*Math.sin(a),0.03+0.22*u-0.42*u*u,r*Math.cos(a)]};
+    for(let i=0;i<36;i++)for(let j=0;j<15;j++) same(f(i/35,j/7-1),normal(f,i/35,j/7-1),3+i/60,0,0.3+rand()*0.5);
+  }
+  // petals
+  const sp=SPECIES[kind];
+  for(let q=0;q<sp.petals;q++){
+    const k=q/(sp.petals-1), place=kind==='rose'?q*GOLDEN:kind==='lotus'?(q%7)/7*TAU:(Math.floor(q/(q>=3?1:1))%3)/3*TAU;
+    const nu=sp.along, ns=sp.across;
+    const grid=[0,1].map(open=>{
+      const pts=[];
+      for(let j=0;j<ns;j++){
+        const s=j/(ns-1)*2-1, curve=petalCurve(kind,k,s,open,nu);
+        pts.push(curve.map((_,i)=>petalPoint(curve,i,s,place)));
+      }
+      return pts;
+    });
+    const nrm=(P,j,i)=>normal((a,b)=>{
+      const jj=Math.min(ns-1,j+(a>0?1:0)), ii=Math.min(nu-1,i+(b>0?1:0));
+      return P[jj][ii];
+    },0,0);
+    for(let i=0;i<nu;i++)for(let j=0;j<ns;j++){
+      const jj=Math.min(j,ns-2), ii=Math.min(i,nu-2);
+      const rim=(i>nu-3||j<1||j>ns-2);
+      add(grid[0][j][i],grid[1][j][i],nrm(grid[0],jj,ii),nrm(grid[1],jj,ii),
+          3.4+k*1.6+i/nu*1.4+rand()*0.25,1,rim?0.95:0.12+0.5*(i/nu)+rand()*0.12);
+    }
+  }
+  // golden heart
+  if(kind!=='rose'){
+    const n=kind==='lotus'?900:260, R=kind==='lotus'?0.24:0.06;
+    for(let i=0;i<n;i++){
+      const r=R*Math.sqrt(i/n), a=i*GOLDEN;
+      const y=kind==='lotus'?0.38-0.1*(r/R)**2:0.35+rand()*0.35;
+      same([r*Math.sin(a),y,r*Math.cos(a)],[0,1,0],5+rand(),2,0.3+rand()*0.6);
+    }
+  }
+  count=d.length/17;
+  gl.bindBuffer(gl.ARRAY_BUFFER,buffers);
+  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(d),gl.STATIC_DRAW);
+  let off=0;
+  for(const [n,s] of [['closed',3],['open',3],['nc',3],['no',3],['info',4],['part',1]]){
+    const loc=gl.getAttribLocation(prog,n);
+    gl.enableVertexAttribArray(loc);
+    gl.vertexAttribPointer(loc,s,gl.FLOAT,false,68,off); off+=s*4;
+  }
+}
+
+// The code panel shows the real functions that drew what you see.
+const STAGES=[
+  [0,'growing stem',stemPoint],[2,'growing leaves',leafPoint],
+  [3.6,'shaping petals',petalCurve],[6,'placing petals',petalPoint],[8,'blooming',()=>frame]
+];
+let stage=-1,lines=[],line=-1;
+function showCode(){
+  let i=0; while(i<STAGES.length-1&&T>=STAGES[i+1][0]) i++;
+  const box=$('code');
+  if(i!==stage){
+    stage=i; line=-1;
+    const fn=i===4?frame:STAGES[i][2];
+    box.textContent='';
+    lines=fn.toString().split('\n').map(t=>{const e=document.createElement('div');e.textContent=t||' ';box.appendChild(e);return e});
+    $('fname').textContent='bloom.js › '+fn.name+'()';
+  }
+  const end=i<4?STAGES[i+1][0]:11;
+  const f=T<11?clamp((T-STAGES[i][0])/(end-STAGES[i][0])):(clock*0.08)%1;
+  const l=Math.min(lines.length-1,Math.floor(f*lines.length));
+  if(l!==line){
+    lines[line]?.classList.remove('on'); line=l; lines[l].classList.add('on');
+    box.scrollTop=Math.max(0,lines[l].offsetTop-box.clientHeight/2);
+  }
+  $('status').textContent='● '+(T>=11?'in bloom':STAGES[i][1])+' · '+count.toLocaleString()+' glyphs';
+}
+
+let last=0;
+function frame(now){
+  const dt=Math.min(0.05,(now-last)/1000||0); last=now; clock+=dt;
+  if(playing&&T<11){T=Math.min(11,T+dt);$('time').value=T}
+  burst*=Math.exp(-dt*2.2);
+  if(!pointers.size){yaw+=(playing?dt*0.12:0)+spin;spin*=0.93}
+  const dpr=Math.min(2,devicePixelRatio||1);
+  const w=Math.round(canvas.clientWidth*dpr),h=Math.round(canvas.clientHeight*dpr);
+  if(canvas.width!==w||canvas.height!==h){canvas.width=w;canvas.height=h}
+  gl.viewport(0,0,w,h);
+  gl.clearColor(0.02,0.012,0.031,1);
+  gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  const aspect=w/h;
+  const dist=Math.max(9.2,7.2/aspect)/zoom;
+  const rgb=[1,3,5].map(i=>parseInt(color.slice(i,i+2),16)/255);
+  gl.uniform1f(U.T,T);gl.uniform1f(U.clock,clock);gl.uniform1f(U.burst,burst);
+  gl.uniform1f(U.yaw,yaw);gl.uniform1f(U.pitch,pitch);gl.uniform1f(U.dist,dist);
+  gl.uniform1f(U.aspect,aspect);gl.uniform1f(U.px,h/2);gl.uniform3fv(U.petal,rgb);
+  // solid letters first, then a soft glow on top
+  gl.enable(gl.DEPTH_TEST);gl.depthMask(true);gl.disable(gl.BLEND);
+  gl.uniform1f(U.glow,0);gl.drawArrays(gl.POINTS,0,count);
+  gl.depthMask(false);gl.enable(gl.BLEND);gl.blendFunc(gl.SRC_ALPHA,gl.ONE);
+  gl.uniform1f(U.glow,1);
+  gl.drawArrays(gl.POINTS,0,Math.floor(count/3));
+  gl.depthMask(true);
+  showCode();
+  requestAnimationFrame(frame);
+}
+
+const pointers=new Map(); let moved=0,pinch=0;
+canvas.addEventListener('pointerdown',e=>{canvas.setPointerCapture(e.pointerId);pointers.set(e.pointerId,e);if(pointers.size===1)moved=0;spin=0;pinch=0});
+canvas.addEventListener('pointermove',e=>{
+  const p=pointers.get(e.pointerId); if(!p)return;
+  const dx=e.clientX-p.clientX,dy=e.clientY-p.clientY; pointers.set(e.pointerId,e); moved+=Math.abs(dx)+Math.abs(dy);
+  if(pointers.size===1){yaw+=dx*0.008;spin=dx*0.002;pitch=Math.max(-0.3,Math.min(1.3,pitch+dy*0.006))}
+  else{const [a,b]=[...pointers.values()];const d=Math.hypot(a.clientX-b.clientX,a.clientY-b.clientY);if(pinch)zoom=Math.max(0.6,Math.min(2.4,zoom*d/pinch));pinch=d;moved+=20}
+});
+const up=e=>{if(!pointers.delete(e.pointerId))return;pinch=0;if(e.type==='pointerup'&&moved<8&&!pointers.size)burst=1};
+canvas.addEventListener('pointerup',up);canvas.addEventListener('pointercancel',up);
+canvas.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(0.6,Math.min(2.4,zoom*Math.exp(-e.deltaY*0.001)))},{passive:false});
+
+function save(){try{localStorage.setItem('codebloom',JSON.stringify({kind,color,words}))}catch(e){}}
+function mark(){
+  document.querySelectorAll('[data-k]').forEach(b=>b.setAttribute('aria-pressed',b.dataset.k===kind));
+  document.querySelectorAll('.sw').forEach(b=>b.setAttribute('aria-pressed',b.dataset.c===color));
+  $('words').textContent=words;
+  $('play').textContent=playing?'❚❚':'▶';
+}
+function regrow(){build();T=0;playing=true;stage=-1;save();mark()}
+['Pink','Red','Amber','Violet','White'].forEach((name,i)=>{
+  const b=document.createElement('button');b.className='sw';b.dataset.c=PAL[i];b.style.setProperty('--c',PAL[i]);b.setAttribute('aria-label',name);
+  b.onclick=()=>{color=PAL[i];save();mark()};$('cols').appendChild(b);
+});
+document.querySelectorAll('[data-k]').forEach(b=>b.onclick=()=>{kind=b.dataset.k;regrow()});
+$('play').onclick=()=>{if(T>=11){T=0;playing=true}else playing=!playing;mark()};
+$('replay').onclick=()=>{T=0;playing=true;mark()};
+$('time').oninput=e=>{T=+e.target.value;playing=false;mark()};
+$('toggle').onclick=e=>{const off=$('app').classList.toggle('nocode');e.currentTarget.setAttribute('aria-pressed',!off)};
+$('msgrow').onsubmit=e=>{e.preventDefault();words=$('msg').value.trim();$('msg').blur();makeAtlas();regrow()};
+
+$('msg').value=words;
+if(!gl){$('err').textContent='This browser cannot draw WebGL.'}
+else{setup();makeAtlas();build();$('time').value=T;mark();requestAnimationFrame(frame)}
+</script>
+</body>
+</html>
